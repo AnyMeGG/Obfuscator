@@ -68,6 +68,20 @@ or via `su -c`, so the app itself never needs to run elevated.
 - **Classic pcap output**: directly loadable in Wireshark/tcpdump, and
   parseable by our analyzer without native libpcap.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push/PR to `main`:
+
+1. **JVM unit tests** — `:app:testDebugUnitTest` (pcap parser and other
+   Android-free logic).
+2. **Native compile check** — strict `gcc -Wall -Wextra` pass over every
+   C file plus functional smoke tests on the host: the port scanner must
+   detect a live listener, the `/proc` parsers must read real kernel
+   tables, and `rscap` must exit with the correct root-required failure
+   code when unprivileged.
+3. **Debug APK** — full AGP + CMake/NDK build; the APK and native build
+   metadata are uploaded as workflow artifacts.
+
 ## Authorization / legal
 
 RootScope is built for penetration testing systems and networks you own or

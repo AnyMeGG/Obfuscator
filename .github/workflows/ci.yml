@@ -53,19 +53,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # jni.h lives in the JDK (Temurin is a full JDK, unlike the headless
+      # runner default); needed for jni_bridge.c.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Compile all C sources with strict flags
         run: |
           cd app/src/main/cpp
-          # Same warning/strictness level the NDK build uses (-Wall -Wextra, C11).
-          for f in sbuf.c rootscan.c procparse.c rscap.c jni_bridge.c; do
-            gcc -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -fsyntax-only -I"$ANDROID_HOME/jni" "$f" || \
-            gcc -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -fsyntax-only "$f"
+          JAVA_INC="$JAVA_HOME/include;$JAVA_HOME/include/linux"
+          # Files define _GNU_SOURCE themselves — do NOT pass -D_GNU_SOURCE
+          # (redefinition warnings). -Werror keeps this honest long-term.
+          for f in sbuf.c rootscan.c procparse.c rscap.c; do
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only "$f"
           done
+          # jni_bridge.c needs the JDK's jni.h; -Wno-... not needed since
+          # Android headers aren't present, but we only syntax-check.
+          gcc -std=c11 -O2 -Wall -Wextra -fsyntax-only \
+            -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" jni_bridge.c
 
       - name: Link + smoke test the capture tool (unprivileged paths)
         run: |
           cd app/src/main/cpp
-          gcc -std=c11 -O2 -D_GNU_SOURCE rscap.c sbuf.c -o /tmp/rscap-host
+          gcc -std=c11 -O2 rscap.c sbuf.c -o /tmp/rscap-host
           /tmp/rscap-host --help > /dev/null       # exits 0, usage printed
           # AF_PACKET needs root; on a rootless runner we assert the correct failure code.
           set +e
@@ -81,19 +94,20 @@ jobs:
           #include <stdlib.h>
           char *rootscan_tcp(const char *host, int lo, int hi, int n_ports_only);
           int main(void) {
-              char *r = rootscan_tcp("127.0.0.1", 1, 1024, 1);
+              /* Range must include the probe port below (8080). */
+              char *r = rootscan_tcp("127.0.0.1", 8070, 8090, 1);
               printf("%s\n", r);
               free(r);
               return 0;
           }
           EOF
-          gcc -std=c11 -O2 -D_GNU_SOURCE -I. /tmp/scan_main.c rootscan.c sbuf.c -o /tmp/scan-host
+          gcc -std=c11 -O2 -I. /tmp/scan_main.c rootscan.c sbuf.c -o /tmp/scan-host
           python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &
           srv=$!
           sleep 1
           out=$(/tmp/scan-host)
-          echo "scan result: $out"
           kill $srv 2>/dev/null || true
+          echo "scan result: $out"
           # The listening server on 8080 must be detected as open.
           echo "$out" | grep -q '"port":8080'
 
@@ -119,7 +133,7 @@ jobs:
               return 0;
           }
           EOF
-          gcc -std=c11 -O2 -D_GNU_SOURCE -I. /tmp/proc_main.c procparse.c sbuf.c -o /tmp/proc-host
+          gcc -std=c11 -O2 -I. /tmp/proc_main.c procparse.c sbuf.c -o /tmp/proc-host
           /tmp/proc-host
 
   apk:
