@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- This app is a professional security testing tool for AUTHORIZED use only. -->
+    <string name="legal_scope_title">Authorized Security Testing Only</string>
+    <string name="legal_scope_body">RootScope is designed for penetration testing and security auditing of systems and networks you own or have explicit written permission to test. Using it against networks or devices without authorization may be illegal. You are responsible for compliance with all applicable laws and the terms of your engagement.</string>
+    <string name="legal_scope_confirm">I confirm this deployment is for authorized security testing</string>
+</resources>

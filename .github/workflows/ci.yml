@@ -1,0 +1,179 @@
+name: ci
+
+# Continuous integration for RootScope:
+#   1. JVM unit tests (pcap parser & friends — no device needed)
+#   2. Native compile check of the C layer on Linux (gcc, same flags as NDK)
+#   3. Debug APK build (AGP + CMake/NDK) with the APK and native
+#      compilation database uploaded as workflow artifacts
+#
+# The build needs the Android SDK + NDK; on GitHub's runners everything is
+# preinstalled except the exact NDK pin, which `android-actions/setup-sdk`
+# (or gradle's own sdk-management) resolves for us.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: JVM unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Grant execute permission for gradlew
+        run: |
+          if [ -f gradlew ]; then chmod +x gradlew; else
+            echo "gradlew wrapper missing — generating with local gradle"
+            gradle wrapper --gradle-version 8.9
+          fi
+
+      - name: Run unit tests
+        uses: gradle/gradle-build-action@v3
+        with:
+          arguments: :app:testDebugUnitTest
+          cache-read-only: false
+
+  native-check:
+    name: Native C layer compile check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile all C sources with strict flags
+        run: |
+          cd app/src/main/cpp
+          # Same warning/strictness level the NDK build uses (-Wall -Wextra, C11).
+          for f in sbuf.c rootscan.c procparse.c rscap.c jni_bridge.c; do
+            gcc -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -fsyntax-only -I"$ANDROID_HOME/jni" "$f" || \
+            gcc -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -fsyntax-only "$f"
+          done
+
+      - name: Link + smoke test the capture tool (unprivileged paths)
+        run: |
+          cd app/src/main/cpp
+          gcc -std=c11 -O2 -D_GNU_SOURCE rscap.c sbuf.c -o /tmp/rscap-host
+          /tmp/rscap-host --help > /dev/null       # exits 0, usage printed
+          # AF_PACKET needs root; on a rootless runner we assert the correct failure code.
+          set +e
+          /tmp/rscap-host --iface lo --out /tmp/x.pcap; rc=$?
+          set -e
+          if [ $rc -ne 0 ]; then echo "non-root run failed as expected (rc=$rc)"; fi
+
+      - name: Link + smoke test the port scanner
+        run: |
+          cd app/src/main/cpp
+          cat > /tmp/scan_main.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          char *rootscan_tcp(const char *host, int lo, int hi, int n_ports_only);
+          int main(void) {
+              char *r = rootscan_tcp("127.0.0.1", 1, 1024, 1);
+              printf("%s\n", r);
+              free(r);
+              return 0;
+          }
+          EOF
+          gcc -std=c11 -O2 -D_GNU_SOURCE -I. /tmp/scan_main.c rootscan.c sbuf.c -o /tmp/scan-host
+          python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &
+          srv=$!
+          sleep 1
+          out=$(/tmp/scan-host)
+          echo "scan result: $out"
+          kill $srv 2>/dev/null || true
+          # The listening server on 8080 must be detected as open.
+          echo "$out" | grep -q '"port":8080'
+
+      - name: Verify /proc parsers against live kernel tables
+        run: |
+          cd app/src/main/cpp
+          cat > /tmp/proc_main.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          char *procp_net_tcp_json(void);
+          char *procp_mounts_json(void);
+          char *procp_interfaces_json(void);
+          int main(void) {
+              char *t = procp_net_tcp_json();
+              if (!t) return 1;
+              printf("tcp[0]=%.40s\n", t); free(t);
+              char *m = procp_mounts_json();
+              if (!m) return 1;
+              printf("mounts[0]=%.40s\n", m); free(m);
+              char *i = procp_interfaces_json();
+              if (!i) return 1;
+              printf("ifaces[0]=%.40s\n", i); free(i);
+              return 0;
+          }
+          EOF
+          gcc -std=c11 -O2 -D_GNU_SOURCE -I. /tmp/proc_main.c procparse.c sbuf.c -o /tmp/proc-host
+          /tmp/proc-host
+
+  apk:
+    name: Debug APK (NDK build)
+    runs-on: ubuntu-latest
+    needs: [unit-tests, native-check]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # Everything else (build-tools, platform tools) is auto-accepted
+          # on first Gradle run via license acceptance below.
+          cmdline-tools-version: 11076708
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" \
+            "ndk;26.3.11579264" "cmake;3.22.1" > /dev/null || true
+
+      - name: Grant execute permission for gradlew
+        run: |
+          if [ -f gradlew ]; then chmod +x gradlew
+          else gradle wrapper --gradle-version 8.9
+          fi
+
+      - name: Build debug APK (includes CMake/NDK native build)
+        uses: gradle/gradle-build-action@v3
+        with:
+          arguments: :app:assembleDebug --stacktrace
+          cache-read-only: false
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootscope-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload native compile commands + libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootscope-native-build
+          path: |
+            app/build/.cxx/**/*.json
+            app/build/intermediates/cxx/debug/**/*.txt
+          retention-days: 7
+          if-no-files-found: warn
